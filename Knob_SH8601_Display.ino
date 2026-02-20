@@ -1,21 +1,25 @@
 /*
  * ═══════════════════════════════════════════════════════════════
- *  Waveshare ESP32-S3-KNOB  —  CORRECT SH8601 AMOLED Display Test
+ *  Waveshare ESP32-S3-KNOB — SH8601 AMOLED + DRV2605 Haptics
  *
- *  THE DISPLAY IS AN SH8601 AMOLED, NOT ST77916!
- *  This sketch uses the ESP-IDF esp_lcd panel API directly,
- *  exactly as Waveshare's official firmware does.
+ *  DISPLAY:  SH8601 AMOLED 360×360 via QSPI @ 40MHz
+ *  HAPTICS:  DRV2605 vibration motor driver via I2C
  *
- *  ► Draws solid color fills and a color bar test pattern.
- *  ► Encoder rotates through patterns.
- *  ► No LVGL required.
+ *  4 Haptic Effects:
+ *  ① Encoder Click    — Sharp Click (effect #6) on every step
+ *  ② Inertia          — Buzz (effect #49/#47) when spinning fast
+ *  ③ Braking          — Long Buzz (effect #118) on sudden stop
+ *  ④ Heartbeat        — Double Click (effect #10) every 4s idle
  *
- *  Verified pins from official Waveshare schematic + demo code:
- *    CS=14  SCLK=13  D0=15  D1=16  D2=17  D3=18  RST=21  BL=47
+ *  Pins (from official Waveshare schematic):
+ *    LCD  CS=14  SCLK=13  D0=15  D1=16  D2=17  D3=18  RST=21  BL=47
+ *    DRV  SDA=11  SCL=12
+ *    ENCODER  A=9  B=10  SW=8
  *    POWER_EN=5
  * ═══════════════════════════════════════════════════════════════
  */
 
+// ─── Display Driver (ESP-IDF) ─────────────────────────────────
 extern "C" {
 #include "driver/gpio.h"
 #include "driver/spi_master.h"
@@ -26,6 +30,14 @@ extern "C" {
 #include "esp_log.h"
 
 }
+
+// ─── Haptic Driver ────────────────────────────────────────────
+#include <Adafruit_DRV2605.h>
+#include <Wire.h>
+
+
+Adafruit_DRV2605 drv;
+bool drvOK = false;
 
 // ─── Pin Definitions ──────────────────────────────────────────
 #define LCD_CS 14
@@ -38,7 +50,10 @@ extern "C" {
 #define LCD_BL 47
 #define POWER_EN 5
 
-// ─── Encoder Pins ─────────────────────────────────────────────
+// DRV2605 uses its OWN I2C bus (not the touch I2C!)
+#define DRV_SDA 11
+#define DRV_SCL 12
+
 #define ENC_A 9
 #define ENC_B 10
 #define ENC_SW 8
@@ -46,11 +61,16 @@ extern "C" {
 // ─── Display Resolution ───────────────────────────────────────
 #define LCD_W 360
 #define LCD_H 360
-#define LCD_BPP 16 // RGB565, 2 bytes per pixel
+#define LCD_BPP 16
 
-static const char *TAG = "SH8601_TEST";
+// ─── DRV2605 Effect IDs ───────────────────────────────────────
+#define HAPTIC_CLICK 6        // Sharp Click 30%   — one encoder step
+#define HAPTIC_INERTIA_MED 49 // Buzz 60%          — medium spin speed
+#define HAPTIC_INERTIA_MAX 47 // Buzz 100%         — fast spin speed
+#define HAPTIC_BRAKE 118      // Long Buzz         — stop after spinning
+#define HAPTIC_HEARTBEAT 10   // Double Click 100% — idle pulse
 
-// ─── SH8601 Init Command Table (from Waveshare official demo) ─
+// ─── SH8601 Init Commands (Waveshare official) ────────────────
 static const sh8601_lcd_init_cmd_t lcd_init_cmds[] = {
     {0xF0, (uint8_t[]){0x28}, 1, 0},
     {0xF2, (uint8_t[]){0x28}, 1, 0},
@@ -239,58 +259,95 @@ static const sh8601_lcd_init_cmd_t lcd_init_cmds[] = {
     {0xD9, (uint8_t[]){0xAA}, 1, 0},
     {0xF3, (uint8_t[]){0x01}, 1, 0},
     {0xF0, (uint8_t[]){0x00}, 1, 0},
-    {0x21, (uint8_t[]){0x00}, 1, 0},   // Display inversion ON (AMOLED standard)
-    {0x11, (uint8_t[]){0x00}, 1, 120}, // Sleep out + 120ms delay
-    {0x29, (uint8_t[]){0x00}, 1, 0},   // Display ON
-    {0x36, (uint8_t[]){0x00}, 1, 0},   // Memory Access Control (no rotation)
+    {0x21, (uint8_t[]){0x00}, 1, 0},
+    {0x11, (uint8_t[]){0x00}, 1, 120},
+    {0x29, (uint8_t[]){0x00}, 1, 0},
+    {0x36, (uint8_t[]){0x00}, 1, 0},
 };
 
 // ─── Globals ──────────────────────────────────────────────────
 static esp_lcd_panel_handle_t panel_handle = NULL;
-
-// We draw one full line at a time to keep RAM usage low.
-// 360 pixels * 2 bytes = 720 bytes per row.
 static uint16_t lineBuf[LCD_W];
 
-// ─── RGB565 color helper ───────────────────────────────────────
-static inline uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b) {
-  // Swap bytes for correct endianness over QSPI
-  uint16_t c = ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
-  return (c >> 8) | (c << 8); // swap bytes
+// ─── Encoder ──────────────────────────────────────────────────
+volatile int encoderPos = 0;
+int lastEncA = HIGH;
+unsigned long lastEncTime = 0;
+#define ENC_DEBOUNCE_MS 8
+
+// ─── Haptic State Machine ─────────────────────────────────────
+// Speed tracking window: count steps in last SPEED_WINDOW_MS
+#define SPEED_WINDOW_MS 100      // measure window
+#define INERTIA_THRESH_MED 6     // steps/100ms → medium inertia
+#define INERTIA_THRESH_MAX 14    // steps/100ms → max inertia
+#define BRAKE_IDLE_MS 130        // ms of stillness before brake fires
+#define HEARTBEAT_PERIOD_MS 4000 // heartbeat every 4 seconds
+
+struct HapticState {
+  // Speed tracking
+  unsigned long windowStart = 0;
+  int stepsInWindow = 0;
+  int lastSpeed = 0; // steps per SPEED_WINDOW_MS
+
+  // Braking
+  bool wasSpinning = false;
+  bool brakeFired = false;
+  unsigned long lastMoveTime = 0;
+
+  // Heartbeat
+  unsigned long lastHeartbeat = 0;
+} h;
+
+// ─── Haptic helper ────────────────────────────────────────────
+void hapticPlay(uint8_t effectID) {
+  if (!drvOK)
+    return;
+  drv.setWaveform(0, effectID);
+  drv.setWaveform(1, 0);
+  drv.run();
 }
 
-// ─── Fill entire screen with one color ────────────────────────
+// ─── Startup haptic greeting (1 strong click + 1 soft bump) ──
+void hapticGreeting() {
+  if (!drvOK)
+    return;
+  drv.setWaveform(0, 1); // Strong Click 100%
+  drv.setWaveform(1, 0);
+  drv.run();
+  delay(200);
+  drv.setWaveform(0, 7); // Soft Bump 100%
+  drv.setWaveform(1, 0);
+  drv.run();
+}
+
+// ─── RGB565 helper (byte-swapped for QSPI) ───────────────────
+static inline uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b) {
+  uint16_t c =
+      ((uint16_t)(r & 0xF8) << 8) | ((uint16_t)(g & 0xFC) << 3) | (b >> 3);
+  return (c >> 8) | (c << 8);
+}
+
+// ─── Fill screen ─────────────────────────────────────────────
 void fillScreen(uint16_t color) {
   for (int x = 0; x < LCD_W; x++)
     lineBuf[x] = color;
-  for (int y = 0; y < LCD_H; y++) {
+  for (int y = 0; y < LCD_H; y++)
     esp_lcd_panel_draw_bitmap(panel_handle, 0, y, LCD_W, y + 1, lineBuf);
-  }
 }
 
-// ─── Color bar test pattern ───────────────────────────────────
+// ─── Color bar pattern ────────────────────────────────────────
 void drawColorBars() {
-  // 8 vertical bars
-  uint16_t colors[8] = {
-      rgb565(255, 0, 0),     // Red
-      rgb565(0, 255, 0),     // Green
-      rgb565(0, 0, 255),     // Blue
-      rgb565(255, 255, 0),   // Yellow
-      rgb565(0, 255, 255),   // Cyan
-      rgb565(255, 0, 255),   // Magenta
-      rgb565(255, 255, 255), // White
-      rgb565(0, 0, 0),       // Black
-  };
-  int barW = LCD_W / 8; // 45px each
-  for (int x = 0; x < LCD_W; x++) {
-    lineBuf[x] = colors[x / barW < 8 ? x / barW : 7];
-  }
-  for (int y = 0; y < LCD_H; y++) {
+  uint16_t colors[8] = {rgb565(255, 0, 0),     rgb565(0, 255, 0),
+                        rgb565(0, 0, 255),     rgb565(255, 255, 0),
+                        rgb565(0, 255, 255),   rgb565(255, 0, 255),
+                        rgb565(255, 255, 255), rgb565(0, 0, 0)};
+  for (int x = 0; x < LCD_W; x++)
+    lineBuf[x] = colors[x * 8 / LCD_W];
+  for (int y = 0; y < LCD_H; y++)
     esp_lcd_panel_draw_bitmap(panel_handle, 0, y, LCD_W, y + 1, lineBuf);
-  }
 }
 
-// ─── Gradient test pattern ────────────────────────────────────
+// ─── Gradient pattern ────────────────────────────────────────
 void drawGradient() {
   for (int y = 0; y < LCD_H; y++) {
     uint8_t g = (uint8_t)(y * 255 / LCD_H);
@@ -301,41 +358,34 @@ void drawGradient() {
   }
 }
 
-// ─── Pattern list ─────────────────────────────────────────────
+// ─── Patterns ────────────────────────────────────────────────
 #define NUM_PATTERNS 5
 int currentPattern = 0;
 
 void drawPattern(int p) {
+  const char *names[] = {"FULL RED", "FULL GREEN", "FULL BLUE", "COLOR BARS",
+                         "GRADIENT"};
+  Serial.printf("-> Pattern %d: %s\n", p, names[p]);
   switch (p) {
   case 0:
     fillScreen(rgb565(255, 0, 0));
-    Serial.println("Pattern: FULL RED");
     break;
   case 1:
     fillScreen(rgb565(0, 255, 0));
-    Serial.println("Pattern: FULL GREEN");
     break;
   case 2:
     fillScreen(rgb565(0, 0, 255));
-    Serial.println("Pattern: FULL BLUE");
     break;
   case 3:
     drawColorBars();
-    Serial.println("Pattern: COLOR BARS");
     break;
   case 4:
     drawGradient();
-    Serial.println("Pattern: GRADIENT");
     break;
   }
 }
 
-// ─── Encoder ──────────────────────────────────────────────────
-int encoderPos = 0;
-int lastEncA = HIGH;
-unsigned long lastEncTime = 0;
-#define ENC_DEBOUNCE_MS 10
-
+// ─── Encoder read ─────────────────────────────────────────────
 void updateEncoder() {
   if (millis() - lastEncTime < ENC_DEBOUNCE_MS)
     return;
@@ -350,18 +400,73 @@ void updateEncoder() {
   }
 }
 
+// ─── Haptic update — called every loop ───────────────────────
+void updateHaptics(int delta) {
+  unsigned long now = millis();
+
+  // ── Speed window refresh ────────────────────────────────────
+  if (now - h.windowStart >= SPEED_WINDOW_MS) {
+    h.lastSpeed = h.stepsInWindow;
+    h.stepsInWindow = 0;
+    h.windowStart = now;
+  }
+
+  if (delta != 0) {
+    // Count every step taken this window
+    h.stepsInWindow += abs(delta);
+    h.lastMoveTime = now;
+    h.brakeFired = false;
+
+    // ── Effect ① & ② — Click or Inertia ──────────────────────
+    if (h.lastSpeed >= INERTIA_THRESH_MAX) {
+      hapticPlay(HAPTIC_INERTIA_MAX);
+      Serial.println("[HAP] INERTIA MAX");
+      h.wasSpinning = true;
+    } else if (h.lastSpeed >= INERTIA_THRESH_MED) {
+      hapticPlay(HAPTIC_INERTIA_MED);
+      Serial.println("[HAP] INERTIA MED");
+      h.wasSpinning = true;
+    } else {
+      hapticPlay(HAPTIC_CLICK);
+      Serial.println("[HAP] click");
+      // Only mark wasSpinning if we were already spinning
+      // (a slow step after fast spin doesn't reset it)
+    }
+
+    // Reset heartbeat timer while using the knob
+    h.lastHeartbeat = now;
+  }
+
+  // ── Effect ③ — Braking: fire once when we stop ───────────────
+  if (h.wasSpinning && !h.brakeFired &&
+      (now - h.lastMoveTime) >= BRAKE_IDLE_MS) {
+    hapticPlay(HAPTIC_BRAKE);
+    Serial.println("[HAP] BRAKE");
+    h.wasSpinning = false;
+    h.brakeFired = true;
+    h.lastHeartbeat = now; // reset heartbeat after brake
+  }
+
+  // ── Effect ④ — Heartbeat: periodic idle pulse ─────────────
+  if ((now - h.lastHeartbeat) >= HEARTBEAT_PERIOD_MS && !h.wasSpinning) {
+    hapticPlay(HAPTIC_HEARTBEAT);
+    Serial.println("[HAP] heartbeat");
+    h.lastHeartbeat = now;
+  }
+}
+
 // ─── setup() ──────────────────────────────────────────────────
 void setup() {
   Serial.begin(115200);
   delay(500);
-  Serial.println("\n=== SH8601 AMOLED Display Test ===");
+  Serial.println("\n=== SH8601 AMOLED + DRV2605 Haptics ===");
 
-  // 1. Enable board power
+  // 1. Power
   pinMode(POWER_EN, OUTPUT);
   digitalWrite(POWER_EN, HIGH);
   delay(200);
 
-  // 2. Backlight OFF while we initialize (avoid showing garbage)
+  // 2. Backlight OFF during init
   pinMode(LCD_BL, OUTPUT);
   digitalWrite(LCD_BL, LOW);
 
@@ -371,7 +476,18 @@ void setup() {
   pinMode(ENC_SW, INPUT_PULLUP);
   lastEncA = digitalRead(ENC_A);
 
-  // ── Initialize SPI bus (QSPI) ────────────────────────────────
+  // 4. DRV2605 Haptic Driver — its own I2C bus (SDA=11, SCL=12)
+  Wire.begin(DRV_SDA, DRV_SCL);
+  if (drv.begin()) {
+    drv.selectLibrary(1);
+    drv.setMode(DRV2605_MODE_INTTRIG);
+    drvOK = true;
+    Serial.println("DRV2605 OK");
+  } else {
+    Serial.println("DRV2605 NOT FOUND — haptics disabled");
+  }
+
+  // 5. SPI bus (QSPI 4-wire)
   const spi_bus_config_t buscfg = {
       .data0_io_num = LCD_D0,
       .data1_io_num = LCD_D1,
@@ -381,39 +497,30 @@ void setup() {
       .max_transfer_sz = LCD_W * LCD_H * LCD_BPP / 8,
   };
   ESP_ERROR_CHECK(spi_bus_initialize(SPI2_HOST, &buscfg, SPI_DMA_CH_AUTO));
-  Serial.println("SPI bus OK");
 
-  // ── Panel IO config ──────────────────────────────────────────
+  // 6. Panel IO
   esp_lcd_panel_io_handle_t io_handle = NULL;
   const esp_lcd_panel_io_spi_config_t io_config = {
       .cs_gpio_num = LCD_CS,
-      .dc_gpio_num = -1, // QSPI: no D/C pin
+      .dc_gpio_num = -1,
       .spi_mode = 0,
-      .pclk_hz = 40 * 1000 * 1000, // 40 MHz (matches official firmware)
+      .pclk_hz = 40 * 1000 * 1000,
       .trans_queue_depth = 10,
       .on_color_trans_done = NULL,
       .user_ctx = NULL,
-      .lcd_cmd_bits = 32, // SH8601 QSPI uses 32-bit commands
+      .lcd_cmd_bits = 32,
       .lcd_param_bits = 8,
-      .flags =
-          {
-              .quad_mode = true,
-          },
+      .flags = {.quad_mode = true},
   };
   ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi((esp_lcd_spi_bus_handle_t)SPI2_HOST,
                                            &io_config, &io_handle));
-  Serial.println("Panel IO OK");
 
-  // ── Vendor / init-command config ─────────────────────────────
+  // 7. Panel / vendor config
   sh8601_vendor_config_t vendor_config = {
       .init_cmds = lcd_init_cmds,
       .init_cmds_size = sizeof(lcd_init_cmds) / sizeof(lcd_init_cmds[0]),
-      .flags =
-          {
-              .use_qspi_interface = 1,
-          },
+      .flags = {.use_qspi_interface = 1},
   };
-
   const esp_lcd_panel_dev_config_t panel_config = {
       .reset_gpio_num = LCD_RST,
       .rgb_ele_order = LCD_RGB_ELEMENT_ORDER_RGB,
@@ -422,18 +529,23 @@ void setup() {
   };
   ESP_ERROR_CHECK(
       esp_lcd_new_panel_sh8601(io_handle, &panel_config, &panel_handle));
-  Serial.println("Panel created OK");
-
   ESP_ERROR_CHECK(esp_lcd_panel_reset(panel_handle));
   ESP_ERROR_CHECK(esp_lcd_panel_init(panel_handle));
-  Serial.println("Panel init OK — display is ON");
+  Serial.println("Display OK");
 
-  // 4. Draw first pattern THEN turn on backlight
+  // 8. First frame + backlight
   drawPattern(currentPattern);
   delay(50);
   digitalWrite(LCD_BL, HIGH);
-  Serial.println("Backlight ON");
-  Serial.println("Turn encoder to cycle patterns | Serial: '0'-'4'=pattern");
+
+  // 9. Startup haptic greeting
+  hapticGreeting();
+
+  // 10. Init heartbeat timer
+  h.windowStart = millis();
+  h.lastHeartbeat = millis();
+
+  Serial.println("Ready! Turn encoder | Serial: 0-4 = pattern");
 }
 
 // ─── loop() ───────────────────────────────────────────────────
@@ -449,11 +561,16 @@ void loop() {
     drawPattern(currentPattern);
   }
 
+  // Haptics — always called (handles all 4 effects)
+  updateHaptics(delta);
+
+  // Serial manual pattern select
   if (Serial.available()) {
     char c = Serial.read();
     if (c >= '0' && c <= '4') {
       currentPattern = c - '0';
       drawPattern(currentPattern);
+      hapticPlay(HAPTIC_CLICK);
     }
   }
 }
